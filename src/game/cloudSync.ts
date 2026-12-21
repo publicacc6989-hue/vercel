@@ -19,19 +19,9 @@ import {
 import type { CategoryBikeBuilds, SavedBikeBuild } from './bikeBuilds';
 import {
   createDefaultDevStudioState,
-  normalizeAudienceAvailability,
-  normalizeDevBikeTunesMap,
-  normalizeDevCameraRigConfig,
-  normalizeDevCharacterRigConfig,
-  normalizeDevCharacterRigConfigsMap,
-  normalizeDevSprintRigConfig,
-  normalizeDevSprintRigConfigsMap,
-  normalizeStockClaimedMap,
-  normalizeStockLimitsMap,
   toPublicDevState,
 } from './devStudioMath';
 import type {
-  DevAudienceAvailability,
   DevArtworkSpec,
   DevCustomBikeSpec,
   DevCustomPartSpec,
@@ -41,11 +31,29 @@ import type {
   DevPublicState,
   DevStudioState,
 } from './devStudioTypes';
+import {
+  applyHydratedItemToState,
+  buildCloudPublicConfigFields,
+  canonicalJsonStringify,
+  type ChunkedPayloadEntry,
+  createBaseStudioStateFromPublicData,
+  type ExtractedStudioItem,
+  extractStudioItemsForCloud,
+  hasPublicConfigContentChanged,
+  hasStudioItemContentChanged,
+  haveStringArraysEqual,
+  isPlainRecord,
+  pickFirestorePublicConfigFields,
+  quickHashString,
+  sanitizeJsonValue,
+  toCloudChunkId,
+  toCloudStudioItemId,
+} from './devStudioCloudCodec';
 import type { AccountBackupPayload, PlayerAccountPublic } from './accountTypes';
 import type { CustomFrameDesign } from './customFrames';
 import type { CustomHandlebarDesign } from './customHandlebars';
 import { getRankTier, mergePlayerProgressionData, type PlayerProgression } from './playerStats';
-import type { BikeConfig, GameSettings, MapId } from './types';
+import type { BikeConfig, GameSettings } from './types';
 import {
   computeItemVersionTag,
   deleteLocalItem,
@@ -66,6 +74,13 @@ import {
 } from './localAssetCache';
 import { encodeArrayBufferToBase64 } from './devCustomModels';
 
+export {
+  canonicalJsonStringify,
+  hasPublicConfigContentChanged,
+  hasStudioItemContentChanged,
+  haveStringArraysEqual,
+};
+
 export interface PlayerCloudSavePayload {
   bestScore: number;
   progression: PlayerProgression;
@@ -81,7 +96,6 @@ export interface PlayerCloudSavePayload {
   clientUpdatedAt: string;
 }
 
-const CHUNK_SLICE_SIZE = 550_000;
 const PUBLIC_STUDIO_READ_TTL_MS = 15_000;
 export const PENDING_PLAYER_CLOUD_SAVE_KEY = 'brakeless_pending_cloud_save_v1';
 
@@ -326,145 +340,16 @@ function invalidatePublicStudioLoadCache(): void {
   cachedPublicStudioLoad = null;
 }
 
-function isPlainRecord(val: unknown): val is Record<string, unknown> {
-  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
-  const proto = Object.getPrototypeOf(val);
-  return proto === Object.prototype || proto === null;
-}
-
 export function sanitizeFirestoreValue<T>(val: T): T {
-  if (val === null || val === undefined) return val;
-  if (typeof val === 'number') {
-    return (Number.isFinite(val) ? val : 0) as unknown as T;
-  }
-  if (typeof val === 'string' || typeof val === 'boolean') {
-    return val;
-  }
-  if (Array.isArray(val)) {
-    const out: unknown[] = [];
-    for (const item of val) {
-      if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue;
-      const cleaned = sanitizeFirestoreValue(item);
-      if (cleaned === undefined) continue;
-      out.push(cleaned);
-    }
-    return out as unknown as T;
-  }
-  if (isPlainRecord(val)) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val)) {
-      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
-      const cleaned = sanitizeFirestoreValue(v);
-      if (cleaned === undefined) continue;
-      out[k] = cleaned;
-    }
-    return out as T;
-  }
-  return undefined as unknown as T;
-}
-
-function quickHashString(str: string): string {
-  let h = 2166136261;
-  const step = Math.max(1, Math.floor(str.length / 512));
-  for (let i = 0; i < str.length; i += step) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return `${str.length}:${(h >>> 0).toString(16)}`;
-}
-
-export function canonicalJsonStringify(val: unknown): string {
-  if (val === null) return 'null';
-  if (val === undefined) return 'undefined';
-  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : '0';
-  if (typeof val === 'boolean' || typeof val === 'string') return JSON.stringify(val);
-  if (Array.isArray(val)) {
-    return `[${val.map((item) => (item === undefined ? 'null' : canonicalJsonStringify(item))).join(',')}]`;
-  }
-  if (typeof val === 'object') {
-    const rec = val as Record<string, unknown>;
-    const keys = Object.keys(rec)
-      .filter((k) => rec[k] !== undefined)
-      .sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonStringify(rec[k])}`).join(',')}}`;
-  }
-  return 'null';
-}
-
-export function haveStringArraysEqual(a: unknown, b: string[]): boolean {
-  if (!Array.isArray(a) || a.length !== b.length) return false;
-  for (let i = 0; i < b.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-export function hasStudioItemContentChanged(
-  existingDocData: Record<string, unknown> | null | undefined,
-  nextItem: {
-    kind: string;
-    itemKey: string;
-    data: Record<string, unknown>;
-    chunkRefs: string[];
-  }
-): boolean {
-  if (!existingDocData || typeof existingDocData !== 'object') return true;
-  if (existingDocData.deleted !== false) return true;
-  if (existingDocData.kind !== nextItem.kind) return true;
-  if (existingDocData.itemKey !== nextItem.itemKey) return true;
-  if (!haveStringArraysEqual(existingDocData.chunkRefs, nextItem.chunkRefs)) return true;
-  const existingSanitized = sanitizeFirestoreValue(existingDocData.data ?? {});
-  return canonicalJsonStringify(existingSanitized) !== canonicalJsonStringify(nextItem.data);
-}
-
-const PUBLIC_CONFIG_COMPARE_KEYS = [
-  'version',
-  'availability',
-  'pricing',
-  'stockLimits',
-  'stockClaimed',
-  'sprintConfig',
-  'mtbSprintConfig',
-  'characterConfig',
-  'cameraConfig',
-  'bikeTunes',
-  'versionState',
-  'catalogItemIds',
-] as const;
-
-export function hasPublicConfigContentChanged(
-  existingPublicData: Record<string, unknown> | null | undefined,
-  nextPublicFields: Record<string, unknown>
-): boolean {
-  if (!existingPublicData || typeof existingPublicData !== 'object') return true;
-  for (const key of PUBLIC_CONFIG_COMPARE_KEYS) {
-    const prevVal = sanitizeFirestoreValue(existingPublicData[key]);
-    const nextVal = sanitizeFirestoreValue(nextPublicFields[key]);
-    if (canonicalJsonStringify(prevVal) !== canonicalJsonStringify(nextVal)) {
-      return true;
-    }
-  }
-  return false;
+  return sanitizeJsonValue(val);
 }
 
 export function toFirestoreStudioItemId(kind: string, rawKey: string): string {
-  const safeKind = kind.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const safeKey = rawKey.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const combined = `${safeKind}__${safeKey}`;
-  if (combined.length <= 128) return combined;
-  return `${combined.slice(0, 114)}_${quickHashString(combined).replace(/[^a-zA-Z0-9]/g, '').slice(0, 12)}`;
+  return toCloudStudioItemId(kind, rawKey);
 }
 
 function toChunkId(itemId: string, partIndex: number, sliceIndex: number): string {
-  const raw = `${itemId}__p${partIndex}__c${sliceIndex}`;
-  if (raw.length <= 128) return raw;
-  return `${raw.slice(0, 110)}_${quickHashString(raw).replace(/[^a-zA-Z0-9]/g, '').slice(0, 12)}`;
-}
-
-function sliceRecordEntries<T>(record: Record<string, T> | undefined, maxKeys: number): Record<string, T> {
-  if (!record || !isPlainRecord(record)) return {};
-  const entries = Object.entries(record).slice(0, maxKeys);
-  return Object.fromEntries(entries);
+  return toCloudChunkId(itemId, partIndex, sliceIndex);
 }
 
 export function buildPublicConfigDocFields(
@@ -474,232 +359,11 @@ export function buildPublicConfigDocFields(
   createdAtValue: unknown,
   updatedAtValue: unknown = null
 ): Record<string, unknown> {
-  const availabilityOut: Record<string, DevAudienceAvailability> = {};
-  for (const [k, v] of Object.entries(state.availability ?? {}).slice(0, 500)) {
-    availabilityOut[k] = normalizeAudienceAvailability(v, !k.startsWith('bike:dev:'));
-  }
-
-  const cleanBody = sanitizeFirestoreValue({
-    ownerUid,
-    version: Math.max(1, Math.min(1000, Math.round(Number(state.version) || 1))),
-    clientUpdatedAt: (state.updatedAt || new Date().toISOString()).slice(0, 64),
-    availability: availabilityOut,
-    pricing: sliceRecordEntries(state.pricing ?? {}, 500),
-    stockLimits: sliceRecordEntries(normalizeStockLimitsMap(state.stockLimits), 500),
-    stockClaimed: sliceRecordEntries(normalizeStockClaimedMap(state.stockClaimed), 500),
-    sprintConfig: (() => {
-      const baseSprint = normalizeDevSprintRigConfig(state.sprintConfig);
-      const byBike = sliceRecordEntries(
-        normalizeDevSprintRigConfigsMap(state.sprintConfigs),
-        200
-      );
-      return Object.keys(byBike).length > 0 ? { ...baseSprint, byBike } : baseSprint;
-    })(),
-    mtbSprintConfig: normalizeDevSprintRigConfig(state.mtbSprintConfig),
-    characterConfig: (() => {
-      const baseChar = normalizeDevCharacterRigConfig(state.characterConfig);
-      const byBike = sliceRecordEntries(
-        normalizeDevCharacterRigConfigsMap(state.characterConfigs),
-        200
-      );
-      return Object.keys(byBike).length > 0 ? { ...baseChar, byBike } : baseChar;
-    })(),
-    cameraConfig: normalizeDevCameraRigConfig(state.cameraConfig),
-    bikeTunes: sliceRecordEntries(normalizeDevBikeTunesMap(state.bikeTunes), 200),
-    versionState: {
-      currentVersion: state.versionState?.currentVersion ?? '1.0.0',
-      releases: (state.versionState?.releases ?? []).slice(0, 40),
-    },
-    catalogItemIds: catalogItemIds.slice(0, 250),
-  });
-
-  return {
-    ...cleanBody,
-    createdAt: createdAtValue,
-    updatedAt: updatedAtValue,
-  };
-}
-
-interface ChunkedPayloadEntry {
-  chunkId: string;
-  index: number;
-  data: string;
-}
-
-function splitPayloadToChunks(
-  itemId: string,
-  partIndex: number,
-  rawPayload: string
-): ChunkedPayloadEntry[] {
-  if (!rawPayload) return [];
-  const out: ChunkedPayloadEntry[] = [];
-  let offset = 0;
-  let sliceIdx = 0;
-  while (offset < rawPayload.length) {
-    const slice = rawPayload.slice(offset, offset + CHUNK_SLICE_SIZE);
-    out.push({
-      chunkId: toChunkId(itemId, partIndex, sliceIdx),
-      index: sliceIdx,
-      data: slice,
-    });
-    offset += CHUNK_SLICE_SIZE;
-    sliceIdx += 1;
-  }
-  return out;
-}
-
-interface ExtractedStudioItem {
-  itemId: string;
-  kind:
-    | 'customBike'
-    | 'stockOverride'
-    | 'customWheelset'
-    | 'customPart'
-    | 'mapHdri'
-    | 'customArtwork';
-  itemKey: string;
-  data: Record<string, unknown>;
-  chunks: ChunkedPayloadEntry[];
-}
-
-function stripPartPayloadForItem(
-  itemId: string,
-  part: DevImportedPartSpec,
-  partIndex: number,
-  chunksOut: ChunkedPayloadEntry[]
-): DevImportedPartSpec & { __chunkCount?: number; __partIndex?: number } {
-  const raw = typeof part.payloadData === 'string' ? part.payloadData : '';
-  if (raw.length <= 24_000) {
-    return part;
-  }
-  const partChunks = splitPayloadToChunks(itemId, partIndex, raw);
-  chunksOut.push(...partChunks);
-  return {
-    ...part,
-    payloadData: '',
-    __partIndex: partIndex,
-    __chunkCount: partChunks.length,
-  };
+  return buildCloudPublicConfigFields(ownerUid, state, catalogItemIds, createdAtValue, updatedAtValue);
 }
 
 function extractStudioItems(state: DevStudioState): ExtractedStudioItem[] {
-  const items: ExtractedStudioItem[] = [];
-
-  for (const bike of (state.customBikes ?? []).slice(0, 60)) {
-    const itemId = toFirestoreStudioItemId('customBike', bike.id);
-    const chunks: ChunkedPayloadEntry[] = [];
-    const strippedParts = (bike.importedParts ?? []).map((p, idx) =>
-      stripPartPayloadForItem(itemId, p, idx, chunks)
-    );
-    items.push({
-      itemId,
-      kind: 'customBike',
-      itemKey: bike.id.slice(0, 128),
-      data: sanitizeFirestoreValue({ ...bike, importedParts: strippedParts }) as unknown as Record<string, unknown>,
-      chunks,
-    });
-  }
-
-  for (const [stockId, ov] of Object.entries(state.stockBikeOverrides ?? {}).slice(0, 60)) {
-    const itemId = toFirestoreStudioItemId('stockOverride', stockId);
-    const chunks: ChunkedPayloadEntry[] = [];
-    const strippedParts = (ov.importedParts ?? []).map((p, idx) =>
-      stripPartPayloadForItem(itemId, p, idx, chunks)
-    );
-    items.push({
-      itemId,
-      kind: 'stockOverride',
-      itemKey: stockId.slice(0, 128),
-      data: sanitizeFirestoreValue({ ...ov, importedParts: strippedParts }) as unknown as Record<string, unknown>,
-      chunks,
-    });
-  }
-
-  for (const ws of (state.customWheelsets ?? []).slice(0, 60)) {
-    const itemId = toFirestoreStudioItemId('customWheelset', ws.id);
-    const chunks: ChunkedPayloadEntry[] = [];
-    const front = ws.frontWheelPart
-      ? stripPartPayloadForItem(itemId, ws.frontWheelPart, 0, chunks)
-      : null;
-    const rear = ws.rearWheelPart
-      ? stripPartPayloadForItem(itemId, ws.rearWheelPart, 1, chunks)
-      : null;
-    items.push({
-      itemId,
-      kind: 'customWheelset',
-      itemKey: ws.id.slice(0, 128),
-      data: sanitizeFirestoreValue({
-        ...ws,
-        frontWheelPart: front,
-        rearWheelPart: rear,
-      }) as unknown as Record<string, unknown>,
-      chunks,
-    });
-  }
-
-  for (const part of (state.customParts ?? []).slice(0, 80)) {
-    const itemId = toFirestoreStudioItemId('customPart', part.id);
-    const chunks: ChunkedPayloadEntry[] = [];
-    const stripped = stripPartPayloadForItem(itemId, part.part, 0, chunks);
-    items.push({
-      itemId,
-      kind: 'customPart',
-      itemKey: part.id.slice(0, 128),
-      data: sanitizeFirestoreValue({ ...part, part: stripped }) as unknown as Record<string, unknown>,
-      chunks,
-    });
-  }
-
-  for (const [mapId, hdri] of Object.entries(state.mapHdris ?? {}).slice(0, 20)) {
-    if (!hdri) continue;
-    const itemId = toFirestoreStudioItemId('mapHdri', mapId);
-    const chunks: ChunkedPayloadEntry[] = [];
-    const raw = typeof hdri.payloadData === 'string' ? hdri.payloadData : '';
-    let strippedHdri: Record<string, unknown> = { ...hdri };
-    if (raw.length > 24_000) {
-      const hdriChunks = splitPayloadToChunks(itemId, 0, raw);
-      chunks.push(...hdriChunks);
-      strippedHdri = {
-        ...hdri,
-        payloadData: '',
-        __partIndex: 0,
-        __chunkCount: hdriChunks.length,
-      };
-    }
-    items.push({
-      itemId,
-      kind: 'mapHdri',
-      itemKey: mapId.slice(0, 128),
-      data: sanitizeFirestoreValue(strippedHdri),
-      chunks,
-    });
-  }
-
-  for (const art of (state.customArtworks ?? []).slice(0, 40)) {
-    const itemId = toFirestoreStudioItemId('customArtwork', art.id);
-    const chunks: ChunkedPayloadEntry[] = [];
-    const raw = typeof art.path === 'string' ? art.path : '';
-    let strippedArt: Record<string, unknown> = { ...art };
-    if (raw.length > 24_000) {
-      const artChunks = splitPayloadToChunks(itemId, 0, raw);
-      chunks.push(...artChunks);
-      strippedArt = {
-        ...art,
-        path: '',
-        __partIndex: 0,
-        __chunkCount: artChunks.length,
-      };
-    }
-    items.push({
-      itemId,
-      kind: 'customArtwork',
-      itemKey: art.id.slice(0, 128),
-      data: sanitizeFirestoreValue(strippedArt),
-      chunks,
-    });
-  }
-
-  return items;
+  return extractStudioItemsForCloud(state);
 }
 
 async function cloudGetJson(
@@ -932,6 +596,7 @@ async function mirrorPublicConfigToFirestore(
   publicFieldsWithoutTimestamps: Record<string, unknown>
 ): Promise<void> {
   if (!db || isFirestoreCircuitOpen()) return;
+  const firestoreSafe = pickFirestorePublicConfigFields(publicFieldsWithoutTimestamps);
   try {
     const ref = doc(db, 'devStudio', 'public');
     const snap = await getDoc(ref);
@@ -941,14 +606,14 @@ async function mirrorPublicConfigToFirestore(
         createdAt: _ignoredCreated,
         updatedAt: _ignoredUpdated,
         ...updatePayload
-      } = publicFieldsWithoutTimestamps;
+      } = firestoreSafe;
       await updateDoc(ref, {
         ...updatePayload,
         updatedAt: serverTimestamp(),
       });
     } else {
       await setDoc(ref, {
-        ...publicFieldsWithoutTimestamps,
+        ...firestoreSafe,
         ownerUid,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1015,6 +680,12 @@ export async function syncDevStudioToFirestore(
       characterConfigs: studioState.characterConfigs ?? {},
       cameraConfig: studioState.cameraConfig ?? null,
       bikeTunes: studioState.bikeTunes ?? {},
+      mapStudioScenes: studioState.mapStudioScenes ?? {},
+      mapStudioMeshes: studioState.mapStudioMeshes ?? [],
+      mapStudioTextures: studioState.mapStudioTextures ?? [],
+      typography: studioState.typography ?? null,
+      mapEarnings: studioState.mapEarnings ?? null,
+      tutorial: studioState.tutorial ?? null,
       versionState: studioState.versionState ?? null,
       bikes: (studioState.customBikes ?? []).map((b) => `${b.id}:${b.updatedAt}`),
       stockOverrides: Object.values(studioState.stockBikeOverrides ?? {}).map((b) => `${b.id}:${b.updatedAt}`),
@@ -1343,61 +1014,7 @@ function describeStudioItemKind(kind: string, data: Record<string, unknown>): st
   return 'Asset';
 }
 
-function applyHydratedItemToState(
-  state: DevStudioState,
-  kind: string,
-  itemKey: string,
-  hydratedData: Record<string, unknown>
-): void {
-  if (kind === 'customBike') {
-    state.customBikes.push(hydratedData as unknown as DevCustomBikeSpec);
-  } else if (kind === 'stockOverride') {
-    state.stockBikeOverrides[itemKey] = hydratedData as unknown as DevCustomBikeSpec;
-  } else if (kind === 'customWheelset') {
-    state.customWheelsets.push(hydratedData as unknown as DevCustomWheelsetSpec);
-  } else if (kind === 'customPart') {
-    const spec = hydratedData as unknown as DevCustomPartSpec;
-    if (spec.part) state.customParts.push(spec);
-  } else if (kind === 'mapHdri') {
-    state.mapHdris[itemKey as MapId] = hydratedData as unknown as DevMapHdriSpec;
-  } else if (kind === 'customArtwork') {
-    state.customArtworks.push(hydratedData as unknown as DevArtworkSpec);
-  }
-}
-
-function createBaseStudioStateFromPublicData(publicData: Record<string, unknown>): DevStudioState {
-  const base = createDefaultDevStudioState(
-    typeof publicData.clientUpdatedAt === 'string' ? publicData.clientUpdatedAt : new Date().toISOString()
-  );
-  return {
-    ...base,
-    version: typeof publicData.version === 'number' ? publicData.version : base.version,
-    availability: (publicData.availability as Record<string, DevAudienceAvailability>) ?? base.availability,
-    pricing: (publicData.pricing as Record<string, number>) ?? base.pricing,
-    stockLimits: (publicData.stockLimits as Record<string, number>) ?? {},
-    stockClaimed: (publicData.stockClaimed as Record<string, number>) ?? {},
-    sprintConfig: normalizeDevSprintRigConfig(publicData.sprintConfig as DevStudioState['sprintConfig']),
-    mtbSprintConfig: normalizeDevSprintRigConfig(publicData.mtbSprintConfig as DevStudioState['mtbSprintConfig']),
-    sprintConfigs: normalizeDevSprintRigConfigsMap(
-      (publicData.sprintConfigs as DevStudioState['sprintConfigs']) ??
-        (publicData.sprintConfig && typeof publicData.sprintConfig === 'object'
-          ? (publicData.sprintConfig as { byBike?: DevStudioState['sprintConfigs'] }).byBike
-          : undefined)
-    ),
-    characterConfig: normalizeDevCharacterRigConfig(publicData.characterConfig as DevStudioState['characterConfig']),
-    characterConfigs: normalizeDevCharacterRigConfigsMap(
-      (publicData.characterConfigs as DevStudioState['characterConfigs']) ??
-        (publicData.characterConfig && typeof publicData.characterConfig === 'object'
-          ? (publicData.characterConfig as { byBike?: DevStudioState['characterConfigs'] }).byBike
-          : undefined)
-    ),
-    cameraConfig: normalizeDevCameraRigConfig(publicData.cameraConfig as DevStudioState['cameraConfig']),
-    bikeTunes: normalizeDevBikeTunesMap(publicData.bikeTunes as DevStudioState['bikeTunes']),
-    versionState: (publicData.versionState as DevStudioState['versionState']) ?? base.versionState,
-    updatedAt:
-      typeof publicData.clientUpdatedAt === 'string' ? publicData.clientUpdatedAt : base.updatedAt,
-  };
-}
+// applyHydratedItemToState & createBaseStudioStateFromPublicData imported from ./devStudioCloudCodec
 
 async function cacheHydratedPartBlobs(
   parts: Array<DevImportedPartSpec | null | undefined>,

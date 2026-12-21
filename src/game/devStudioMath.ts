@@ -4898,5 +4898,149 @@ export function resolveCharacterRigConfigForFrameAndBar(
   return resolveCharacterRigConfigForFrame(cleanFrame, fallback, byBike);
 }
 
+const EPOCH_ZERO_ISO = '1970-01-01T00:00:00.000Z';
+
+function stripTimestampAndByBike(obj: object | undefined | null): string {
+  if (!obj || typeof obj !== 'object') return '';
+  const { updatedAt: _u, byBike: _b, ...rest } = obj as Record<string, unknown>;
+  return JSON.stringify(rest);
+}
+
+export function hasNonDefaultDevStudioContent(
+  rawState: Partial<DevStudioState | DevPublicState> | null | undefined
+): boolean {
+  if (!rawState || typeof rawState !== 'object') return false;
+
+  if (Array.isArray(rawState.customBikes) && rawState.customBikes.length > 0) return true;
+  if (Array.isArray(rawState.customWheelsets) && rawState.customWheelsets.length > 0) return true;
+  if (Array.isArray(rawState.customParts) && rawState.customParts.length > 0) return true;
+  if (rawState.stockBikeOverrides && Object.keys(rawState.stockBikeOverrides).length > 0) return true;
+  if (rawState.mapHdris && Object.keys(rawState.mapHdris).length > 0) return true;
+  if (Array.isArray(rawState.customArtworks) && rawState.customArtworks.length > 0) return true;
+  if (Array.isArray(rawState.autoRigCharacters) && rawState.autoRigCharacters.length > 0) return true;
+  if (Array.isArray(rawState.mapStudioMeshes) && rawState.mapStudioMeshes.length > 0) return true;
+  if (Array.isArray(rawState.mapStudioTextures) && rawState.mapStudioTextures.length > 0) return true;
+  if (rawState.mapStudioScenes && Object.keys(rawState.mapStudioScenes).length > 0) return true;
+  if (rawState.bikeTunes && Object.keys(rawState.bikeTunes).length > 0) return true;
+  if (rawState.sprintConfigs && Object.keys(rawState.sprintConfigs).length > 0) return true;
+  if (rawState.characterConfigs && Object.keys(rawState.characterConfigs).length > 0) return true;
+  if (rawState.stockLimits && Object.keys(rawState.stockLimits).length > 0) return true;
+  if (
+    rawState.stockClaimed &&
+    Object.values(rawState.stockClaimed).some((v) => Number(v) > 0)
+  ) {
+    return true;
+  }
+
+  if (rawState.versionState) {
+    if ((rawState.versionState.releases?.length ?? 0) > 1) return true;
+    if (
+      typeof rawState.versionState.currentVersion === 'string' &&
+      rawState.versionState.currentVersion !== '1.0.0'
+    ) {
+      return true;
+    }
+  }
+
+  // Legacy nested byBike rigs
+  const rawSprintByBike = (rawState.sprintConfig as unknown as { byBike?: Record<string, unknown> } | undefined)?.byBike;
+  if (rawSprintByBike && typeof rawSprintByBike === 'object' && Object.keys(rawSprintByBike).length > 0) {
+    return true;
+  }
+  const rawCharByBike = (rawState.characterConfig as unknown as { byBike?: Record<string, unknown> } | undefined)?.byBike;
+  if (rawCharByBike && typeof rawCharByBike === 'object' && Object.keys(rawCharByBike).length > 0) {
+    return true;
+  }
+
+  // Availability diffs against stock seed catalog defaults
+  const defaultSeed = createDefaultDevStudioState(EPOCH_ZERO_ISO);
+  if (rawState.availability && typeof rawState.availability === 'object') {
+    for (const [k, v] of Object.entries(rawState.availability)) {
+      const def = defaultSeed.availability[k];
+      const fallbackBool = def ? def.players : !k.startsWith('bike:dev:');
+      const norm = normalizeAudienceAvailability(v, fallbackBool);
+      if (!def) {
+        return true;
+      }
+      if (norm.dev !== def.dev || norm.players !== def.players) {
+        return true;
+      }
+    }
+  }
+
+  // Pricing diffs against catalog defaults
+  if (rawState.pricing && typeof rawState.pricing === 'object') {
+    for (const [k, v] of Object.entries(rawState.pricing)) {
+      if (typeof k !== 'string' || k.startsWith('feature:')) continue;
+      if (normalizeCatalogPrice(v, getDefaultCatalogPrice(k)) !== getDefaultCatalogPrice(k)) {
+        return true;
+      }
+    }
+  }
+
+  // Rig, camera, typography, tutorial, and map earnings diffs (timestamp-insensitive)
+  if (rawState.sprintConfig) {
+    const defSprint = normalizeDevSprintRigConfig(defaultSeed.sprintConfig);
+    const curSprint = normalizeDevSprintRigConfig(rawState.sprintConfig);
+    if (stripTimestampAndByBike(curSprint) !== stripTimestampAndByBike(defSprint)) {
+      return true;
+    }
+  }
+  if (rawState.mtbSprintConfig) {
+    const defMtbSprint = normalizeDevSprintRigConfig(defaultSeed.mtbSprintConfig);
+    const curMtbSprint = normalizeDevSprintRigConfig(rawState.mtbSprintConfig);
+    if (stripTimestampAndByBike(curMtbSprint) !== stripTimestampAndByBike(defMtbSprint)) {
+      return true;
+    }
+  }
+  if (rawState.characterConfig) {
+    const defChar = normalizeDevCharacterRigConfig(defaultSeed.characterConfig);
+    const curChar = normalizeDevCharacterRigConfig(rawState.characterConfig);
+    if (stripTimestampAndByBike(curChar) !== stripTimestampAndByBike(defChar)) {
+      return true;
+    }
+  }
+  if (rawState.cameraConfig) {
+    const defCam = normalizeDevCameraRigConfig(defaultSeed.cameraConfig);
+    const curCam = normalizeDevCameraRigConfig(rawState.cameraConfig);
+    if (stripTimestampAndByBike(curCam) !== stripTimestampAndByBike(defCam)) {
+      return true;
+    }
+  }
+  if (rawState.typography) {
+    const defTypo = normalizeDevTypographyConfig(defaultSeed.typography);
+    const curTypo = normalizeDevTypographyConfig(rawState.typography);
+    if (stripTimestampAndByBike(curTypo) !== stripTimestampAndByBike(defTypo)) {
+      return true;
+    }
+  }
+  if (rawState.tutorial) {
+    const defTut = normalizeDevTutorialConfig(defaultSeed.tutorial);
+    const curTut = normalizeDevTutorialConfig(rawState.tutorial);
+    if (stripTimestampAndByBike(curTut) !== stripTimestampAndByBike(defTut)) {
+      return true;
+    }
+  }
+  if (rawState.mapEarnings && typeof rawState.mapEarnings === 'object') {
+    const defEarn = createDefaultDevMapEarningsMap();
+    const curEarn = {
+      ...defEarn,
+      ...normalizeDevMapEarningsMap(rawState.mapEarnings),
+    };
+    if (JSON.stringify(curEarn) !== JSON.stringify(defEarn)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function hasNonDefaultDevPublicContent(
+  pub: Partial<DevPublicState> | null | undefined
+): boolean {
+  return hasNonDefaultDevStudioContent(pub);
+}
+
+
 
 

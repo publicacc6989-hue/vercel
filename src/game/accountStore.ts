@@ -1926,4 +1926,64 @@ export class LocalAccountStore {
       };
     });
   }
+
+  public exportAuthMeta(): {
+    sessionSecret?: string;
+    devSecondCodeSalt?: string;
+    devSecondCodeHash?: string;
+  } {
+    const store = this.readStore();
+    return {
+      ...(store.sessionSecret ? { sessionSecret: store.sessionSecret } : {}),
+      ...(store.devSecondCodeSalt && store.devSecondCodeHash
+        ? {
+            devSecondCodeSalt: store.devSecondCodeSalt,
+            devSecondCodeHash: store.devSecondCodeHash,
+          }
+        : {}),
+    };
+  }
+
+  public async importAuthMetaIfUnset(meta: {
+    sessionSecret?: unknown;
+    devSecondCodeSalt?: unknown;
+    devSecondCodeHash?: unknown;
+  }): Promise<boolean> {
+    if (!meta || typeof meta !== 'object') return false;
+    return this.runSerialized(() => {
+      const store = this.readStore();
+      let changed = false;
+      const incomingSecret =
+        typeof meta.sessionSecret === 'string' && meta.sessionSecret.trim().length >= 32
+          ? meta.sessionSecret.trim()
+          : '';
+      const incomingSalt =
+        typeof meta.devSecondCodeSalt === 'string' && meta.devSecondCodeSalt.trim().length > 0
+          ? meta.devSecondCodeSalt.trim()
+          : '';
+      const incomingHash =
+        typeof meta.devSecondCodeHash === 'string' && meta.devSecondCodeHash.trim().length > 0
+          ? meta.devSecondCodeHash.trim()
+          : '';
+
+      if (incomingSecret && store.sessionSecret !== incomingSecret) {
+        store.sessionSecret = incomingSecret;
+        this.cachedSessionSecret = incomingSecret;
+        changed = true;
+      }
+      if (
+        incomingSalt &&
+        incomingHash &&
+        (!store.devSecondCodeSalt || !store.devSecondCodeHash)
+      ) {
+        store.devSecondCodeSalt = incomingSalt;
+        store.devSecondCodeHash = incomingHash;
+        changed = true;
+      }
+      if (changed) {
+        this.writeFileAtomic(store);
+      }
+      return changed;
+    });
+  }
 }

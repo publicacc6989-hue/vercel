@@ -14,6 +14,21 @@ import {
   type PlayerCloudSavePayload,
   type StorageLike,
 } from './cloudSync.ts';
+import {
+  applyHydratedItemToState,
+  buildCloudPublicConfigFields,
+  createBaseStudioStateFromPublicData,
+  extractStudioItemsForCloud,
+  FIRESTORE_PUBLIC_CONFIG_ALLOWED_KEYS,
+  hydrateCatalogItemSync,
+  pickFirestorePublicConfigFields,
+  type CatalogStudioItemKind,
+} from './devStudioCloudCodec.ts';
+import {
+  createDefaultDevStudioState,
+  createNewDevBikeSpec,
+  normalizeDevTypographyConfig,
+} from './devStudioMath.ts';
 import { DEFAULT_PLAYER_PROGRESSION } from './playerStats.ts';
 import { DEFAULT_BIKE_CONFIG, DEFAULT_SETTINGS } from './types.ts';
 
@@ -162,6 +177,67 @@ test('player-facing availability updates re-open the sync popup when finished, d
     }),
     false
   );
+});
+
+test('devStudioCloudCodec round-trips bikes with chunked meshes, availability, typography, and projects Firestore allowlist', () => {
+  const state = createDefaultDevStudioState('2026-12-20T10:00:00.000Z');
+  const bike = createNewDevBikeSpec({ id: 'dev-codec-1', name: 'Codec Track', chassis: 'fixie' });
+  const largePayload = 'A'.repeat(40_000);
+  bike.importedParts = [
+    {
+      id: 'codec-frame',
+      slot: 'frame',
+      name: 'Codec Frame',
+      format: 'glb',
+      payloadData: largePayload,
+      payloadUrl: '/api/dev/assets/codec-frame.glb',
+      replaceStockSlot: true,
+      transform: { pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1] },
+    },
+  ];
+  state.customBikes = [bike];
+  state.availability['feature:frame-builder'] = { dev: true, players: false };
+  state.typography = normalizeDevTypographyConfig({
+    ...state.typography,
+    uiScalePct: 112,
+  });
+
+  const extracted = extractStudioItemsForCloud(state);
+  assert.equal(extracted.length, 1);
+  assert.ok(extracted[0].chunks.length > 0);
+
+  const pubFields = buildCloudPublicConfigFields(
+    'server-sync',
+    state,
+    extracted.map((e) => e.itemId),
+    null,
+    null
+  );
+  const firestoreOnly = pickFirestorePublicConfigFields(pubFields);
+  const allowedSet = new Set<string>(FIRESTORE_PUBLIC_CONFIG_ALLOWED_KEYS);
+  for (const key of Object.keys(firestoreOnly)) {
+    assert.ok(allowedSet.has(key), `Unexpected Firestore key: ${key}`);
+  }
+  assert.equal(firestoreOnly.typography, undefined);
+
+  const rebuilt = createBaseStudioStateFromPublicData(pubFields);
+  for (const item of extracted) {
+    const chunksMap: Record<string, string> = {};
+    for (const ch of item.chunks) chunksMap[ch.chunkId] = ch.data;
+    const hydrated = hydrateCatalogItemSync(
+      item.itemId,
+      item.kind as CatalogStudioItemKind,
+      item.data,
+      chunksMap
+    );
+    assert.ok(hydrated);
+    applyHydratedItemToState(rebuilt, item.kind, item.itemKey, hydrated);
+  }
+
+  assert.equal(rebuilt.customBikes.length, 1);
+  assert.equal(rebuilt.customBikes[0].importedParts[0].payloadData, largePayload);
+  assert.deepEqual(rebuilt.availability['feature:frame-builder'], { dev: true, players: false });
+  assert.equal(rebuilt.typography?.uiScalePct, 112);
 });
 
 

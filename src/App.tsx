@@ -153,6 +153,8 @@ import {
 import {
   applyDevBikeToBikeConfig,
   createDefaultDevStudioState,
+  hasNonDefaultDevPublicContent,
+  hasNonDefaultDevStudioContent,
   isCatalogItemAvailableForUser,
   isDeveloperAccount,
   normalizeDevTypographyConfig,
@@ -1291,7 +1293,11 @@ export default function App() {
   }, []);
 
   const filterResolvableCloudAssets = useCallback(
-    (cloudPub: DevPublicState, serverPub: DevPublicState | null): DevPublicState => {
+    (
+      cloudPub: DevPublicState,
+      serverPub: DevPublicState | null,
+      options: { allowServerAssetUrls?: boolean } = {}
+    ): DevPublicState => {
       const serverUrls = new Set<string>();
       const collectServerUrls = (pub: DevPublicState | null) => {
         if (!pub) return;
@@ -1315,6 +1321,7 @@ export default function App() {
       };
       collectServerUrls(serverPub);
 
+      const allowAllServerUrls = Boolean(options.allowServerAssetUrls);
       const isResolvablePart = (
         part: { payloadData?: string; payloadUrl?: string } | null | undefined
       ): boolean => {
@@ -1322,6 +1329,7 @@ export default function App() {
         if (typeof part.payloadData === 'string' && part.payloadData.length > 0) return true;
         if (typeof part.payloadUrl === 'string' && part.payloadUrl.length > 0) {
           if (!part.payloadUrl.startsWith('/api/dev/assets/')) return true;
+          if (allowAllServerUrls) return true;
           return serverUrls.has(part.payloadUrl);
         }
         return false;
@@ -1359,7 +1367,9 @@ export default function App() {
     try {
       const cachedLocal = await hydrateDevStudioFromLocalCache(viewerIsDev);
       if (cachedLocal) {
-        cachedPublicState = filterResolvableCloudAssets(cachedLocal.publicState, null);
+        cachedPublicState = filterResolvableCloudAssets(cachedLocal.publicState, null, {
+          allowServerAssetUrls: true,
+        });
         syncPublicDevState(cachedPublicState);
       }
     } catch {
@@ -1378,7 +1388,13 @@ export default function App() {
         if (serverPub) {
           const cachedTs = Date.parse(cachedPublicState?.updatedAt || '') || 0;
           const serverTs = Date.parse(serverPub.updatedAt || '') || 0;
-          if (!cachedPublicState || serverTs > cachedTs + 1000) {
+          const cachedHasContent = hasNonDefaultDevPublicContent(cachedPublicState);
+          const serverHasContent = hasNonDefaultDevPublicContent(serverPub);
+          const shouldAdoptServer =
+            !cachedPublicState ||
+            (serverHasContent && (!cachedHasContent || serverTs >= cachedTs)) ||
+            (!cachedHasContent && serverTs > cachedTs + 1000);
+          if (shouldAdoptServer) {
             syncPublicDevState(serverPub);
             return serverPub;
           }
@@ -1407,7 +1423,9 @@ export default function App() {
         try {
           const cachedLocal = await hydrateDevStudioFromLocalCache(viewerIsDev);
           if (cachedLocal) {
-            cachedPublicState = filterResolvableCloudAssets(cachedLocal.publicState, null);
+            cachedPublicState = filterResolvableCloudAssets(cachedLocal.publicState, null, {
+              allowServerAssetUrls: true,
+            });
             syncPublicDevState(cachedPublicState);
           }
         } catch {
@@ -1441,18 +1459,19 @@ export default function App() {
       const [serverPub, cloudRes] = await Promise.all([fetchServer(), fetchCloud()]);
       let resolvedPublicState: DevPublicState | null = null;
       if (cloudRes) {
-        const safeCloud = filterResolvableCloudAssets(cloudRes.publicState, serverPub);
+        const safeCloud = filterResolvableCloudAssets(cloudRes.publicState, serverPub, {
+          allowServerAssetUrls: serverPub === null,
+        });
         if (serverPub) {
           const serverTs = Date.parse(serverPub.updatedAt || '') || 0;
           const cloudTs = Date.parse(cloudRes.clientUpdatedAt || '') || 0;
-          const cloudHasUsableAssets =
-            safeCloud.customBikes.length > 0 ||
-            (safeCloud.customWheelsets?.length ?? 0) > 0 ||
-            (safeCloud.customParts?.length ?? 0) > 0 ||
-            Object.keys(safeCloud.stockBikeOverrides ?? {}).length > 0 ||
-            Object.keys(safeCloud.mapHdris ?? {}).length > 0 ||
-            (safeCloud.customArtworks?.length ?? 0) > 0;
-          if (cloudTs > serverTs + 1000 || cloudHasUsableAssets) {
+          const cloudHasContent = hasNonDefaultDevPublicContent(safeCloud);
+          const serverHasContent = hasNonDefaultDevPublicContent(serverPub);
+          if (
+            (cloudHasContent && !serverHasContent) ||
+            (cloudHasContent && cloudTs > serverTs + 1000) ||
+            (!serverHasContent && cloudTs > serverTs + 1000)
+          ) {
             resolvedPublicState = safeCloud;
           } else {
             resolvedPublicState = serverPub;
@@ -1462,6 +1481,14 @@ export default function App() {
         }
       } else if (serverPub) {
         resolvedPublicState = serverPub;
+      }
+
+      if (
+        resolvedPublicState &&
+        !hasNonDefaultDevPublicContent(resolvedPublicState) &&
+        hasNonDefaultDevPublicContent(cachedPublicState)
+      ) {
+        resolvedPublicState = cachedPublicState;
       }
 
       if (resolvedPublicState) {
@@ -1996,11 +2023,19 @@ export default function App() {
           devStudioStateRef.current = nextStudio;
           setDevStudioState(nextStudio);
           syncPublicDevState(nextPub);
-          if (!hData.hydrated || forcePush) {
+          const shouldPushToCloud =
+            forcePush ||
+            Boolean(hData.serverNewerThanCloud) ||
+            (!cloudBackup?.studioState && hasNonDefaultDevStudioContent(nextStudio));
+          if (shouldPushToCloud) {
             await enqueueDevStudioCloudSync(nextStudio, forcePush);
           } else {
             setCloudSyncStatus('synced');
-            setCloudSyncMessage('Restored Developer Studio & accounts from Firestore.');
+            setCloudSyncMessage(
+              hData.hydrated
+                ? 'Restored Developer Studio & accounts from cloud.'
+                : 'Developer Studio & accounts are up to date with cloud.'
+            );
           }
         }
         if (hData?.account && currentAccountRef.current?.id === hData.account.id) {
@@ -5467,6 +5502,9 @@ export default function App() {
             devStudioStateRef.current = studioState;
             setDevStudioState(studioState);
             syncPublicDevState(publicState);
+            if (cloudUserRef.current && isCloudAdminUser(cloudUserRef.current)) {
+              enqueueDevStudioCloudSync(studioState, false);
+            }
           }}
           cloudConfigured={isFirebaseConfigured()}
           cloudAdminConnected={isCloudAdminUser(cloudUser)}

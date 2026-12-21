@@ -370,6 +370,25 @@ export async function getDevStudioChunksByParentSql(parentItemId: string) {
   }
 }
 
+export async function getDevStudioChunksByParentIdsSql(parentItemIds: string[]) {
+  if (parentItemIds.length === 0) return [];
+  try {
+    const out: Array<typeof devStudioChunks.$inferSelect> = [];
+    for (let i = 0; i < parentItemIds.length; i += 50) {
+      const batch = parentItemIds.slice(i, i + 50);
+      const rows = await db
+        .select()
+        .from(devStudioChunks)
+        .where(inArray(devStudioChunks.parentItemId, batch))
+        .orderBy(devStudioChunks.chunkIndex);
+      out.push(...rows);
+    }
+    return out;
+  } catch (error) {
+    throw wrapDbError('loading studio chunks for items', error);
+  }
+}
+
 export async function upsertDevStudioChunkSql(params: {
   chunkId: string;
   parentItemId: string;

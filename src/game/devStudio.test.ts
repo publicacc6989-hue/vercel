@@ -43,6 +43,8 @@ import {
   getOppositeSprintPointId,
   getPrimaryVariantKeyForSlot,
   hasCustomCharacterRigForFrame,
+  hasNonDefaultDevPublicContent,
+  hasNonDefaultDevStudioContent,
   doesAvailabilityUpdateAffectPlayers,
   getVisibleColorSwatchesForDevBike,
   isCatalogItemAvailable,
@@ -5057,6 +5059,106 @@ test('DevStudioStore export/import preserves per-bike & uploaded-handlebar sprin
     const frameBarKey = makeHandlebarPoseRigKey('stock:tsunami-snm100', `custom:${uploadedBar.id}`);
     assert.equal(importedPublic.characterConfigs?.[frameBarKey]?.handReachOffset, 0.08);
     assert.equal(importedPublic.characterConfigs?.[frameBarKey]?.stopOffsets?.hipHeightOffset, -0.09);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('hasNonDefaultDevStudioContent & DevStudioStore.hydrateFromCloud never lose availability/pricing or overwrite populated stores with empty defaults', async () => {
+  const fresh = createDefaultDevStudioState('2030-01-01T00:00:00.000Z');
+  assert.equal(hasNonDefaultDevStudioContent(fresh), false);
+  assert.equal(hasNonDefaultDevPublicContent(toPublicDevState(fresh, false)), false);
+
+  const availChanged = createDefaultDevStudioState('2026-01-01T00:00:00.000Z');
+  availChanged.availability['feature:frame-builder'] = { dev: true, players: false };
+  assert.equal(hasNonDefaultDevStudioContent(availChanged), true);
+  assert.equal(hasNonDefaultDevPublicContent(toPublicDevState(availChanged, false)), true);
+
+  const priceChanged = createDefaultDevStudioState('2026-01-01T00:00:00.000Z');
+  priceChanged.pricing['bike:tsunami-snm100'] = 4200;
+  assert.equal(hasNonDefaultDevStudioContent(priceChanged), true);
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'dev-studio-hydrate-'));
+  try {
+    // 1. Fresh store uses 1970 sentinel timestamp and accepts older availability/pricing cloud save
+    const freshStore = new DevStudioStore(path.join(dir, 'fresh.json'));
+    assert.equal(freshStore.getStudioState().updatedAt, '1970-01-01T00:00:00.000Z');
+
+    const resAvail = await freshStore.hydrateFromCloud(availChanged);
+    assert.equal(resAvail.hydrated, true);
+    assert.equal(resAvail.serverNewerThanCloud, false);
+    assert.deepEqual(resAvail.state.availability['feature:frame-builder'], {
+      dev: true,
+      players: false,
+    });
+
+    // 2. Populated store MUST NOT be overwritten even if incoming empty default has a future timestamp
+    const emptyFutureDefault = createDefaultDevStudioState('2035-01-01T00:00:00.000Z');
+    const resEmpty = await freshStore.hydrateFromCloud(emptyFutureDefault);
+    assert.equal(resEmpty.hydrated, false);
+    assert.equal(resEmpty.serverNewerThanCloud, true);
+    assert.deepEqual(resEmpty.state.availability['feature:frame-builder'], {
+      dev: true,
+      players: false,
+    });
+
+    // 3. Large GLB saved on disk stays compact on disk while exportFullStateForCloudSnapshot re-inlines it without mutating store
+    const glbBytes = Buffer.alloc(80 * 1024, 0x55);
+    const glbB64 = glbBytes.toString('base64');
+    const bikeSpec = createNewDevBikeSpec({ id: 'dev-sql-snap', name: 'SQL Snap Bike', chassis: 'fixie' });
+    bikeSpec.importedParts = [
+      {
+        id: 'snap-part-1',
+        slot: 'frame',
+        name: 'Frame GLB',
+        format: 'glb',
+        payloadData: glbB64,
+        replaceStockSlot: true,
+        transform: { pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1] },
+      },
+    ];
+    await freshStore.saveCustomBike(bikeSpec, { markUnavailableOnFinish: false });
+    assert.equal(freshStore.getStudioState().customBikes[0].importedParts[0].payloadData, '');
+
+    const fullSnap = freshStore.exportFullStateForCloudSnapshot();
+    assert.equal(fullSnap.customBikes[0].importedParts[0].payloadData, glbB64);
+    // Non-mutating check: store in-memory state still keeps payloadData empty & points to /api/dev/assets
+    assert.equal(freshStore.getStudioState().customBikes[0].importedParts[0].payloadData, '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('LocalAccountStore exportAuthMeta and importAuthMetaIfUnset restore sessionSecret and claimed dev passcode across wipes', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dev-auth-meta-'));
+  try {
+    const storeA = new LocalAccountStore(path.join(dir, 'accounts-a.json'));
+    const claim = await storeA.claimDevAccount({
+      username: 'kaito',
+      betaCode: 'CHUCKWRKS',
+      password: 'Password123!',
+      confirmPassword: 'Password123!',
+    });
+    assert.equal(claim.ok, true);
+    const secondClaim = await storeA.claimDevSecondCode({
+      secondCode: 'StudioPass99',
+      confirmSecondCode: 'StudioPass99',
+    });
+    assert.equal(secondClaim.ok, true);
+
+    const exportedMeta = storeA.exportAuthMeta();
+    const exportedBackups = storeA.exportAllAccountBackups();
+
+    // Simulate wiped disk in storeB -> hydrate auth meta + backups -> verify token & passcode still work!
+    const storeB = new LocalAccountStore(path.join(dir, 'accounts-b.json'));
+    const appliedMeta = await storeB.importAuthMetaIfUnset(exportedMeta);
+    assert.equal(appliedMeta, true);
+    await storeB.importAccountBackups(exportedBackups, { onlyInsertMissingOrEmptyExisting: true });
+
+    assert.equal(storeB.verifyDevSecondCode('StudioPass99'), true);
+    if (claim.ok) {
+      assert.ok(storeB.verifySessionToken(claim.token), 'Previous session token must stay valid after restart');
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

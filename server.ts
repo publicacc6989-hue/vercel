@@ -25,12 +25,27 @@ import {
 } from './src/game/feedbackTypes.ts';
 import {
   doesAvailabilityUpdateAffectPlayers,
+  hasNonDefaultDevStudioContent,
   isCatalogItemAvailableForUser,
   isDeveloperAccount,
   normalizeCatalogPrice,
   VALID_DEV_MAP_IDS,
 } from './src/game/devStudioMath.ts';
-import { DEV_UPDATE_LOADING_MIN_MS, type DevAudienceAvailability } from './src/game/devStudioTypes.ts';
+import {
+  applyHydratedItemToState,
+  buildCloudPublicConfigFields,
+  CATALOG_STUDIO_ITEM_KINDS,
+  canonicalJsonStringify,
+  collectReferencedDevAssetFilenames,
+  createBaseStudioStateFromPublicData,
+  extractStudioItemsForCloud,
+  hydrateCatalogItemSync,
+  reassembleChunksSync,
+  splitPayloadToChunks,
+  toCloudStudioItemId,
+  type CatalogStudioItemKind,
+} from './src/game/devStudioCloudCodec.ts';
+import { DEV_UPDATE_LOADING_MIN_MS, type DevAudienceAvailability, type DevStudioState } from './src/game/devStudioTypes.ts';
 import {
   createDefaultMaintenanceState,
   normalizeMaintenanceState,
@@ -51,11 +66,13 @@ import {
   deleteFeedbackReportSql,
   getDevStudioBackupSql,
   getDevStudioChunkSql,
+  getDevStudioChunksByParentIdsSql,
   getDevStudioChunksByParentSql,
   getDevStudioItemSql,
   getDevStudioPublicConfigSql,
   getPlayerSaveByUid,
   getUserRoleByUid,
+  listDevStudioItemsSql,
   listFeedbackReportsSql,
   listPublicLeaderboardSql,
   updateFeedbackReportSql,
@@ -500,8 +517,505 @@ async function startServer(): Promise<void> {
     return account;
   }
 
-  async function syncAccountsToStudioState() {
-    return devStudioStore.syncAccountsSnapshot(accountStore.exportAllAccountBackups());
+  let onSqlCacheInvalidate: ((itemId?: string) => void) | null = null;
+  let sqlHydratedOnce = false;
+  let sqlHydrationPromise: Promise<boolean> | null = null;
+  let sqlPersistQueue: Promise<void> = Promise.resolve();
+  let lastSqlPublicConfigHash = '';
+  const lastSqlItemHashes = new Map<string, string>();
+  const lastRawAssetStatKeys = new Map<string, string>();
+  const knownSqlCatalogItemIds = new Set<string>();
+  const knownSqlRawAssetIds = new Set<string>();
+  let lastSqlAccountsHash = '';
+  let lastSqlAuthMetaHash = '';
+
+  function sha1Hex(input: string | Buffer): string {
+    return crypto.createHash('sha1').update(input).digest('hex');
+  }
+
+  function decodeRawAssetRowBuffer(
+    row: { itemId: string; data: Record<string, unknown>; chunkRefs: string[] },
+    chunksMap: Record<string, string>
+  ): Buffer | null {
+    const inlineB64 = typeof row.data?.payloadBase64 === 'string' ? row.data.payloadBase64 : '';
+    const chunkCount =
+      typeof row.data?.__chunkCount === 'number'
+        ? row.data.__chunkCount
+        : row.chunkRefs.length;
+    const base64Str =
+      inlineB64 ||
+      (chunkCount > 0 ? reassembleChunksSync(row.itemId, 0, chunkCount, chunksMap) : '');
+    if (!base64Str) return null;
+    try {
+      return Buffer.from(base64Str, 'base64');
+    } catch {
+      return null;
+    }
+  }
+
+  async function restoreRawAssetFromSqlIfMissing(
+    safeFilename: string,
+    targetPath: string
+  ): Promise<boolean> {
+    if (!isSqlConfigured()) return false;
+    try {
+      const rawItemId = toCloudStudioItemId('rawAsset', safeFilename);
+      const row = await getDevStudioItemSql(rawItemId);
+      if (!row || row.deleted || row.kind !== 'rawAsset') return false;
+      const chunkRows =
+        row.chunkRefs.length > 0 ? await getDevStudioChunksByParentSql(rawItemId) : [];
+      const chunksMap: Record<string, string> = {};
+      for (const ch of chunkRows) {
+        chunksMap[ch.chunkId] = ch.data;
+      }
+      const buf = decodeRawAssetRowBuffer(row, chunksMap);
+      if (!buf) return false;
+      const dir = path.dirname(targetPath);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${targetPath}.${crypto.randomUUID()}.tmp`;
+      fs.writeFileSync(tmp, buf);
+      fs.renameSync(tmp, targetPath);
+      try {
+        const st = fs.statSync(targetPath);
+        lastRawAssetStatKeys.set(safeFilename, `${st.size}:${Math.round(st.mtimeMs)}`);
+        lastSqlItemHashes.set(rawItemId, `stat:${st.size}:${buf.length}`);
+        knownSqlRawAssetIds.add(rawItemId);
+      } catch {
+        // ignore stat error
+      }
+      return true;
+    } catch (err) {
+      console.error(`[CloudSQL] Failed restoring raw asset ${safeFilename}:`, err);
+      return false;
+    }
+  }
+
+  async function hydrateServerStateFromCloudSql(): Promise<boolean> {
+    if (!isSqlConfigured()) return false;
+    if (sqlHydrationPromise) return sqlHydrationPromise;
+
+    sqlHydrationPromise = (async () => {
+      try {
+        const [publicConfigRow, itemRows, accountsBackupRow, authMetaBackupRow] =
+          await Promise.all([
+            getDevStudioPublicConfigSql(),
+            listDevStudioItemsSql(),
+            getDevStudioBackupSql('accounts'),
+            getDevStudioBackupSql('auth-meta'),
+          ]);
+
+        if (
+          authMetaBackupRow &&
+          Array.isArray(authMetaBackupRow.accounts) &&
+          authMetaBackupRow.accounts[0]
+        ) {
+          await accountStore.importAuthMetaIfUnset(authMetaBackupRow.accounts[0]);
+          lastSqlAuthMetaHash = sha1Hex(canonicalJsonStringify(authMetaBackupRow.accounts[0]));
+        }
+
+        if (
+          accountsBackupRow &&
+          Array.isArray(accountsBackupRow.accounts) &&
+          accountsBackupRow.accounts.length > 0
+        ) {
+          await accountStore.importAccountBackups(accountsBackupRow.accounts, {
+            onlyInsertMissingOrEmptyExisting: true,
+          });
+          lastSqlAccountsHash = sha1Hex(canonicalJsonStringify(accountsBackupRow.accounts));
+        }
+
+        const activeRows = itemRows.filter((r) => !r.deleted);
+        const parentIdsNeedingChunks = activeRows
+          .filter((r) => Array.isArray(r.chunkRefs) && r.chunkRefs.length > 0)
+          .map((r) => r.itemId);
+        const allChunks =
+          parentIdsNeedingChunks.length > 0
+            ? await getDevStudioChunksByParentIdsSql(parentIdsNeedingChunks)
+            : [];
+        const chunksByParent = new Map<string, Record<string, string>>();
+        for (const ch of allChunks) {
+          let map = chunksByParent.get(ch.parentItemId);
+          if (!map) {
+            map = {};
+            chunksByParent.set(ch.parentItemId, map);
+          }
+          map[ch.chunkId] = ch.data;
+        }
+
+        const assetsDir = devStudioStore.getAssetsDir();
+        for (const row of activeRows) {
+          if (row.kind === 'rawAsset') {
+            knownSqlRawAssetIds.add(row.itemId);
+            const rawName = String(row.itemKey || row.data?.filename || '');
+            const safeFilename = path.basename(rawName);
+            const targetPath = resolveConfinedAssetPath(safeFilename);
+            if (!targetPath) continue;
+            const itemChunks = chunksByParent.get(row.itemId) ?? {};
+            const expectedLen =
+              typeof row.data?.byteLength === 'number' ? row.data.byteLength : -1;
+            const needsWrite =
+              !fs.existsSync(targetPath) ||
+              (expectedLen >= 0 && fs.statSync(targetPath).size !== expectedLen);
+            if (needsWrite) {
+              const buf = decodeRawAssetRowBuffer(row, itemChunks);
+              if (buf) {
+                if (!fs.existsSync(assetsDir)) fs.mkdirSync(assetsDir, { recursive: true });
+                const tmp = `${targetPath}.${crypto.randomUUID()}.tmp`;
+                fs.writeFileSync(tmp, buf);
+                fs.renameSync(tmp, targetPath);
+              }
+            }
+            if (fs.existsSync(targetPath)) {
+              const st = fs.statSync(targetPath);
+              lastRawAssetStatKeys.set(safeFilename, `${st.size}:${Math.round(st.mtimeMs)}`);
+              lastSqlItemHashes.set(
+                row.itemId,
+                typeof row.data?.sha1 === 'string' ? row.data.sha1 : `${st.size}`
+              );
+            }
+          } else if (CATALOG_STUDIO_ITEM_KINDS.has(row.kind)) {
+            knownSqlCatalogItemIds.add(row.itemId);
+          }
+        }
+
+        const hasActiveCatalogItems = activeRows.some((r) =>
+          CATALOG_STUDIO_ITEM_KINDS.has(r.kind)
+        );
+
+        let hydratedStudioFromSql = false;
+        if (publicConfigRow || hasActiveCatalogItems) {
+          const publicPayload: Record<string, unknown> = publicConfigRow
+            ? {
+                ...publicConfigRow.publicConfig,
+                ownerUid: publicConfigRow.ownerUid,
+                version: publicConfigRow.version,
+                clientUpdatedAt: publicConfigRow.clientUpdatedAt,
+                catalogItemIds: publicConfigRow.catalogItemIds,
+                createdAt: publicConfigRow.createdAt.toISOString(),
+                updatedAt: publicConfigRow.updatedAt.toISOString(),
+              }
+            : {};
+          const reconstructedState: DevStudioState = createBaseStudioStateFromPublicData(publicPayload);
+          if (publicConfigRow?.clientUpdatedAt) {
+            reconstructedState.updatedAt = publicConfigRow.clientUpdatedAt;
+          } else if (publicConfigRow?.updatedAt) {
+            reconstructedState.updatedAt = publicConfigRow.updatedAt.toISOString();
+          }
+
+          for (const row of activeRows) {
+            if (!CATALOG_STUDIO_ITEM_KINDS.has(row.kind)) continue;
+            const itemChunks = chunksByParent.get(row.itemId) ?? {};
+            const hydratedData = hydrateCatalogItemSync(
+              row.itemId,
+              row.kind as CatalogStudioItemKind,
+              row.data,
+              itemChunks
+            );
+            if (hydratedData) {
+              applyHydratedItemToState(reconstructedState, row.kind, row.itemKey, hydratedData);
+            }
+          }
+
+          if (hasNonDefaultDevStudioContent(reconstructedState)) {
+            const hydrateRes = await devStudioStore.hydrateFromCloud(reconstructedState);
+            hydratedStudioFromSql = hydrateRes.hydrated;
+            if (hydrateRes.serverNewerThanCloud) {
+              void persistDevStudioToCloudSql({ includeAccounts: true });
+            }
+          } else if (hasNonDefaultDevStudioContent(devStudioStore.getStudioState())) {
+            void persistDevStudioToCloudSql({ includeAccounts: true });
+          }
+        } else {
+          const localHasContent = hasNonDefaultDevStudioContent(devStudioStore.getStudioState());
+          const hasLocalAccounts = accountStore.listAllAccounts().length > 0;
+          if (localHasContent || hasLocalAccounts) {
+            void persistDevStudioToCloudSql({ includeAccounts: true });
+          }
+        }
+
+        if (hydratedStudioFromSql) {
+          console.log('[CloudSQL] Hydrated Developer Studio & assets from PostgreSQL.');
+        }
+        sqlHydratedOnce = true;
+        return true;
+      } catch (err) {
+        console.error('[CloudSQL] Startup hydration failed (will retry lazily):', err);
+        return false;
+      } finally {
+        sqlHydrationPromise = null;
+      }
+    })();
+
+    return sqlHydrationPromise;
+  }
+
+  async function ensureHydratedFromCloudSql(): Promise<void> {
+    if (sqlHydratedOnce || !isSqlConfigured()) return;
+    await hydrateServerStateFromCloudSql();
+  }
+
+  async function runPersistAccountsAndAuthMetaNow(): Promise<void> {
+    if (!isSqlConfigured()) return;
+    const nowIso = new Date().toISOString();
+    const accountsList = accountStore.exportAllAccountBackups();
+    const accountsHash = sha1Hex(canonicalJsonStringify(accountsList));
+    if (accountsHash !== lastSqlAccountsHash && accountsList.length > 0) {
+      await upsertDevStudioBackupSql({
+        backupId: 'accounts',
+        ownerUid: 'server-sync',
+        accounts: accountsList as unknown as Record<string, unknown>[],
+        clientUpdatedAt: nowIso,
+      });
+      lastSqlAccountsHash = accountsHash;
+    }
+
+    const authMeta = accountStore.exportAuthMeta() as unknown as Record<string, unknown>;
+    const authMetaHash = sha1Hex(canonicalJsonStringify(authMeta));
+    if (authMetaHash !== lastSqlAuthMetaHash) {
+      await upsertDevStudioBackupSql({
+        backupId: 'auth-meta',
+        ownerUid: 'server-sync',
+        accounts: [authMeta],
+        clientUpdatedAt: nowIso,
+      });
+      lastSqlAuthMetaHash = authMetaHash;
+    }
+  }
+
+  function persistAccountsAndAuthMetaToCloudSql(): Promise<void> {
+    if (!isSqlConfigured()) return Promise.resolve();
+    const job = sqlPersistQueue
+      .catch(() => void 0)
+      .then(() => runPersistAccountsAndAuthMetaNow())
+      .catch((err) => {
+        console.error('[CloudSQL] Account backup persist error:', err);
+      });
+    sqlPersistQueue = job;
+    return job;
+  }
+
+  function persistDevStudioToCloudSql(
+    options: {
+      wipeMeshesFirst?: boolean;
+      includeAccounts?: boolean;
+      rawAssetFilenames?: string[];
+      force?: boolean;
+    } = {}
+  ): Promise<void> {
+    if (!isSqlConfigured()) return Promise.resolve();
+    const job = sqlPersistQueue
+      .catch(() => void 0)
+      .then(async () => {
+        if (!options.wipeMeshesFirst) {
+          await ensureHydratedFromCloudSql();
+        } else {
+          await wipeDevStudioMeshesSql();
+          lastSqlItemHashes.clear();
+          lastRawAssetStatKeys.clear();
+          knownSqlCatalogItemIds.clear();
+          knownSqlRawAssetIds.clear();
+          lastSqlPublicConfigHash = '';
+          onSqlCacheInvalidate?.();
+        }
+
+        const fullState = devStudioStore.exportFullStateForCloudSnapshot();
+        const catalogItems = extractStudioItemsForCloud(fullState);
+        const catalogItemIds = catalogItems.map((it) => it.itemId);
+        const activeCatalogSet = new Set(catalogItemIds);
+        const nowIso = fullState.updatedAt || new Date().toISOString();
+
+        for (const item of catalogItems) {
+          const itemDigest = sha1Hex(
+            `${item.kind}|${item.itemKey}|${canonicalJsonStringify(item.data)}|${item.chunks
+              .map((c) => sha1Hex(c.data))
+              .join(',')}`
+          );
+          if (!options.force && lastSqlItemHashes.get(item.itemId) === itemDigest) {
+            knownSqlCatalogItemIds.add(item.itemId);
+            continue;
+          }
+          if (item.chunks.length > 0) {
+            await upsertDevStudioChunksBatchSql(
+              item.chunks.map((c) => ({
+                chunkId: c.chunkId,
+                parentItemId: item.itemId,
+                ownerUid: 'server-sync',
+                chunkIndex: c.index,
+                data: c.data,
+              }))
+            );
+          }
+          await upsertDevStudioItemSql({
+            itemId: item.itemId,
+            ownerUid: 'server-sync',
+            kind: item.kind,
+            itemKey: item.itemKey,
+            data: item.data,
+            chunkRefs: item.chunks.map((c) => c.chunkId).slice(0, 128),
+            deleted: false,
+            clientUpdatedAt: nowIso,
+          });
+          lastSqlItemHashes.set(item.itemId, itemDigest);
+          knownSqlCatalogItemIds.add(item.itemId);
+          onSqlCacheInvalidate?.(item.itemId);
+        }
+
+        for (const prevId of [...knownSqlCatalogItemIds]) {
+          if (!activeCatalogSet.has(prevId)) {
+            await deleteDevStudioItemSql(prevId);
+            knownSqlCatalogItemIds.delete(prevId);
+            lastSqlItemHashes.delete(prevId);
+            onSqlCacheInvalidate?.(prevId);
+          }
+        }
+
+        // Persist raw binary files in data/dev-assets/ so /api/dev/assets/* always survives resets
+        const assetsDir = devStudioStore.getAssetsDir();
+        const candidateFiles = new Set<string>(collectReferencedDevAssetFilenames(fullState));
+        for (const fn of options.rawAssetFilenames ?? []) {
+          const clean = path.basename(String(fn || ''));
+          if (clean && !clean.startsWith('.')) candidateFiles.add(clean);
+        }
+        if (fs.existsSync(assetsDir)) {
+          try {
+            for (const entry of fs.readdirSync(assetsDir)) {
+              if (!entry || entry.startsWith('.')) continue;
+              candidateFiles.add(entry);
+            }
+          } catch {
+            // ignore readdir failure
+          }
+        }
+
+        const activeRawIds = new Set<string>();
+        for (const filename of candidateFiles) {
+          const resolved = resolveConfinedAssetPath(filename);
+          if (!resolved || !fs.existsSync(resolved)) continue;
+          let st: fs.Stats;
+          try {
+            st = fs.statSync(resolved);
+          } catch {
+            continue;
+          }
+          if (!st.isFile() || st.size > 64 * 1024 * 1024) continue;
+          const rawItemId = toCloudStudioItemId('rawAsset', filename);
+          activeRawIds.add(rawItemId);
+          knownSqlRawAssetIds.add(rawItemId);
+          const statKey = `${st.size}:${Math.round(st.mtimeMs)}`;
+          if (!options.force && lastRawAssetStatKeys.get(filename) === statKey) {
+            continue;
+          }
+          const buf = fs.readFileSync(resolved);
+          const fileSha1 = sha1Hex(buf);
+          if (!options.force && lastSqlItemHashes.get(rawItemId) === fileSha1) {
+            lastRawAssetStatKeys.set(filename, statKey);
+            continue;
+          }
+          const b64 = buf.toString('base64');
+          const chunks =
+            b64.length > 24_000 ? splitPayloadToChunks(rawItemId, 0, b64) : [];
+          if (chunks.length > 0) {
+            await upsertDevStudioChunksBatchSql(
+              chunks.map((c) => ({
+                chunkId: c.chunkId,
+                parentItemId: rawItemId,
+                ownerUid: 'server-sync',
+                chunkIndex: c.index,
+                data: c.data,
+              }))
+            );
+          }
+          await upsertDevStudioItemSql({
+            itemId: rawItemId,
+            ownerUid: 'server-sync',
+            kind: 'rawAsset',
+            itemKey: filename.slice(0, 128),
+            data: {
+              filename,
+              encoding: 'base64',
+              byteLength: st.size,
+              sha1: fileSha1,
+              ...(chunks.length > 0
+                ? { __partIndex: 0, __chunkCount: chunks.length }
+                : { payloadBase64: b64 }),
+            },
+            chunkRefs: chunks.map((c) => c.chunkId).slice(0, 128),
+            deleted: false,
+            clientUpdatedAt: nowIso,
+          });
+          lastRawAssetStatKeys.set(filename, statKey);
+          lastSqlItemHashes.set(rawItemId, fileSha1);
+        }
+
+        if (sqlHydratedOnce) {
+          for (const prevRawId of [...knownSqlRawAssetIds]) {
+            if (!activeRawIds.has(prevRawId)) {
+              await deleteDevStudioItemSql(prevRawId);
+              knownSqlRawAssetIds.delete(prevRawId);
+              lastSqlItemHashes.delete(prevRawId);
+            }
+          }
+        }
+
+        const fullPublicFields = buildCloudPublicConfigFields(
+          'server-sync',
+          fullState,
+          catalogItemIds,
+          null,
+          null
+        );
+        const {
+          ownerUid: _ownerUid,
+          version: pubVersion,
+          clientUpdatedAt: pubClientUpdatedAt,
+          catalogItemIds: pubCatalogIds,
+          createdAt: _createdAt,
+          updatedAt: _updatedAt,
+          ...publicConfigObj
+        } = fullPublicFields;
+        const pubDigest = sha1Hex(
+          canonicalJsonStringify({
+            version: pubVersion,
+            publicConfigObj,
+            pubCatalogIds,
+          })
+        );
+        if (options.force || pubDigest !== lastSqlPublicConfigHash) {
+          await upsertDevStudioPublicConfigSql({
+            ownerUid: 'server-sync',
+            version: typeof pubVersion === 'number' ? pubVersion : 1,
+            clientUpdatedAt:
+              typeof pubClientUpdatedAt === 'string' ? pubClientUpdatedAt : nowIso,
+            publicConfig: publicConfigObj,
+            catalogItemIds: Array.isArray(pubCatalogIds)
+              ? (pubCatalogIds as string[])
+              : [],
+          });
+          lastSqlPublicConfigHash = pubDigest;
+          onSqlCacheInvalidate?.();
+        }
+
+        if (options.includeAccounts !== false) {
+          await runPersistAccountsAndAuthMetaNow();
+        }
+      })
+      .catch((err) => {
+        console.error('[CloudSQL] Dev Studio write-through failed:', err);
+      });
+    sqlPersistQueue = job;
+    return job;
+  }
+
+  async function syncAccountsToStudioState(
+    options: { persistSql?: boolean } = {}
+  ) {
+    const nextState = await devStudioStore.syncAccountsSnapshot(
+      accountStore.exportAllAccountBackups()
+    );
+    if (options.persistSql !== false) {
+      await persistDevStudioToCloudSql({ includeAccounts: true });
+    }
+    return nextState;
   }
 
   function resolveConfinedAssetPath(filenameRaw: unknown): string | null {
@@ -716,6 +1230,7 @@ async function startServer(): Promise<void> {
       });
       return;
     }
+    void persistAccountsAndAuthMetaToCloudSql();
     res.status(201).json({
       token: result.token,
       account: result.account,
@@ -740,6 +1255,7 @@ async function startServer(): Promise<void> {
       });
       return;
     }
+    void persistAccountsAndAuthMetaToCloudSql();
     res.status(201).json({
       token: result.token,
       account: result.account,
@@ -793,6 +1309,7 @@ async function startServer(): Promise<void> {
       });
       return;
     }
+    void persistAccountsAndAuthMetaToCloudSql();
     res.json({
       token: result.token,
       account: result.account,
@@ -857,6 +1374,7 @@ async function startServer(): Promise<void> {
       });
       return;
     }
+    void persistAccountsAndAuthMetaToCloudSql();
     res.json({
       token: result.token,
       account: result.account,
@@ -924,6 +1442,7 @@ async function startServer(): Promise<void> {
       res.status(404).json({ error: 'Account not found.' });
       return;
     }
+    void persistAccountsAndAuthMetaToCloudSql();
     const found = accountStore.getAccountWithBackupById(claims.accountId);
     res.json({
       account: updated,
@@ -1071,6 +1590,7 @@ async function startServer(): Promise<void> {
         : 'Reloading uploaded bike meshes and assets. Please wait…';
 
     const resetResult = await devStudioStore.resetAllUploadedMeshes();
+    await persistDevStudioToCloudSql({ wipeMeshesFirst: true, includeAccounts: true });
     clearResumeCountdownTimer();
     kickAllActiveMatchesForUpdate();
     maintenanceState = saveMaintenanceState({
@@ -1200,6 +1720,7 @@ async function startServer(): Promise<void> {
     if (!account) return;
     try {
       const imported = await devStudioStore.importUploadedMeshesBundle(req.body);
+      await persistDevStudioToCloudSql({ includeAccounts: true });
       broadcastAllClients({
         type: 'dev:public_state',
         publicState: imported.publicState,
@@ -1222,12 +1743,14 @@ async function startServer(): Promise<void> {
   // -------------------------------------------------------------------------
   // Developer Studio API (Public read-only availability/version + Kaito-gated tools)
   // -------------------------------------------------------------------------
-  app.get('/api/dev/public-state', (req, res) => {
+  app.get('/api/dev/public-state', async (req, res) => {
+    await ensureHydratedFromCloudSql();
     const viewerIsDev = isRequestFromDevAccount(req);
     res.json({ publicState: devStudioStore.getPublicState(viewerIsDev) });
   });
 
-  app.get('/api/dev/passcode-status', (req, res) => {
+  app.get('/api/dev/passcode-status', async (req, res) => {
+    await ensureHydratedFromCloudSql();
     const account = requireDevAccount(req, res);
     if (!account) return;
     res.json({
@@ -1237,6 +1760,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/dev/claim-passcode', async (req, res) => {
+    await ensureHydratedFromCloudSql();
     const account = requireDevAccount(req, res);
     if (!account) return;
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
@@ -1257,6 +1781,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/dev/verify', async (req, res) => {
+    await ensureHydratedFromCloudSql();
     const account = requireDevAccount(req, res);
     if (!account) return;
     if (!accountStore.getDevSecondCodeStatus().configured) {
@@ -1271,7 +1796,7 @@ async function startServer(): Promise<void> {
       res.status(403).json({ error: 'Incorrect secondary code. Access denied.' });
       return;
     }
-    const studioState = await syncAccountsToStudioState();
+    const studioState = await syncAccountsToStudioState({ persistSql: false });
     res.json({
       ok: true,
       studioState,
@@ -1280,9 +1805,10 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/dev/studio-state', async (req, res) => {
+    await ensureHydratedFromCloudSql();
     const account = requireDevWithPasscode(req, res);
     if (!account) return;
-    const studioState = await syncAccountsToStudioState();
+    const studioState = await syncAccountsToStudioState({ persistSql: false });
     res.json({
       studioState,
       publicState: devStudioStore.getPublicState(true),
@@ -1702,7 +2228,7 @@ async function startServer(): Promise<void> {
   app.get('/api/dev/players', async (req, res) => {
     const devAccount = requireDevWithPasscode(req, res);
     if (!devAccount) return;
-    await syncAccountsToStudioState();
+    await syncAccountsToStudioState({ persistSql: false });
     const devPublic = devStudioStore.getPublicState(true);
     res.json({
       ok: true,
@@ -2223,6 +2749,7 @@ async function startServer(): Promise<void> {
       hydratedMeshLruBytes = 0;
     }
   }
+  onSqlCacheInvalidate = invalidatePublicStudioSqlCache;
 
   function ensureSqlReady(res: express.Response): boolean {
     if (!isSqlConfigured()) {
@@ -2412,6 +2939,7 @@ async function startServer(): Promise<void> {
 
   app.get('/api/cloud/dev-studio/public', async (req, res) => {
     if (!ensureSqlReady(res)) return;
+    await ensureHydratedFromCloudSql();
     const now = Date.now();
     if (publicStudioSqlCache && publicStudioSqlCache.expiresAt > now) {
       res.setHeader('ETag', publicStudioSqlCache.etag);
@@ -3075,6 +3603,7 @@ async function startServer(): Promise<void> {
         fs.mkdirSync(assetsDir, { recursive: true });
       }
 
+      const downloadedFilenames: string[] = [];
       const downloadToLocalAsset = async (
         remoteUrl: string,
         localFilename: string
@@ -3090,6 +3619,7 @@ async function startServer(): Promise<void> {
         }
         const buf = Buffer.from(await dl.arrayBuffer());
         fs.writeFileSync(targetPath, buf);
+        downloadedFilenames.push(cleanFile);
         return `/api/dev/assets/${encodeURIComponent(cleanFile)}`;
       };
 
@@ -3175,6 +3705,11 @@ async function startServer(): Promise<void> {
           await saveTexSlot('metal', 'metalness', metalEntry);
         }
 
+        await persistDevStudioToCloudSql({
+          includeAccounts: false,
+          rawAssetFilenames: downloadedFilenames,
+        });
+
         res.json({
           ok: true,
           importType: 'textures',
@@ -3193,6 +3728,10 @@ async function startServer(): Promise<void> {
       if (glbBranch?.glb?.url || glbBranch?.url) {
         const glbUrl = String(glbBranch?.glb?.url ?? glbBranch?.url);
         const localUrl = await downloadToLocalAsset(glbUrl, `ph-${safeId}.glb`);
+        await persistDevStudioToCloudSql({
+          includeAccounts: false,
+          rawAssetFilenames: downloadedFilenames,
+        });
         res.json({
           ok: true,
           importType: 'models',
@@ -3263,6 +3802,11 @@ async function startServer(): Promise<void> {
 
       const localGltfName = `ph-${safeId}.gltf`;
       fs.writeFileSync(path.join(assetsDir, localGltfName), JSON.stringify(gltfJson));
+      downloadedFilenames.push(localGltfName);
+      await persistDevStudioToCloudSql({
+        includeAccounts: false,
+        rawAssetFilenames: downloadedFilenames,
+      });
       res.json({
         ok: true,
         importType: 'models',
@@ -3318,7 +3862,7 @@ async function startServer(): Promise<void> {
   app.post(
     '/api/dev/assets/chunk',
     express.raw({ limit: '32mb', type: '*/*' }),
-    (req, res) => {
+    async (req, res) => {
       const account = requireDevWithPasscode(req, res);
       if (!account) return;
       const rawId = String(req.query.assetId || req.headers['x-asset-id'] || '');
@@ -3409,6 +3953,13 @@ async function startServer(): Promise<void> {
         }
       }
 
+      if (ext !== 'brks') {
+        await persistDevStudioToCloudSql({
+          includeAccounts: false,
+          rawAssetFilenames: [finalFilename],
+        });
+      }
+
       res.json({
         ok: true,
         completed: true,
@@ -3418,13 +3969,17 @@ async function startServer(): Promise<void> {
     }
   );
 
-  app.get('/api/dev/assets/:filename', (req, res) => {
+  app.get('/api/dev/assets/:filename', async (req, res) => {
+    await ensureHydratedFromCloudSql();
     const filePath = resolveConfinedAssetPath(req.params.filename);
     if (!filePath) {
       res.status(400).json({ error: 'Invalid asset filename.' });
       return;
     }
     const safeFilename = path.basename(filePath);
+    if (!fs.existsSync(filePath)) {
+      await restoreRawAssetFromSqlIfMissing(safeFilename, filePath);
+    }
     if (!fs.existsSync(filePath)) {
       res.status(404).json({ error: 'Asset not found.' });
       return;
@@ -3516,6 +4071,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/dev/cloud-hydrate', async (req, res) => {
+    await ensureHydratedFromCloudSql();
     const account = requireDevAccount(req, res);
     if (!account) return;
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
@@ -3532,11 +4088,14 @@ async function startServer(): Promise<void> {
         })
       : {
           hydrated: false,
+          serverNewerThanCloud: hasNonDefaultDevStudioContent(devStudioStore.getStudioState()),
           state: devStudioStore.getStudioState(),
           publicState: devStudioStore.getPublicState(true),
         };
 
-    const studioState = await syncAccountsToStudioState();
+    const studioState = await syncAccountsToStudioState({
+      persistSql: studioRes.hydrated || accountsRes.importedCount > 0,
+    });
     const refreshedAccount = accountStore.getAccountWithBackupById(account.id);
     if (studioRes.hydrated) {
       broadcastAllClients({
@@ -3547,6 +4106,7 @@ async function startServer(): Promise<void> {
     res.json({
       ok: true,
       hydrated: studioRes.hydrated,
+      serverNewerThanCloud: studioRes.serverNewerThanCloud,
       importedAccountsCount: accountsRes.importedCount,
       studioState,
       publicState: devStudioStore.getPublicState(true),
@@ -4288,6 +4848,7 @@ async function startServer(): Promise<void> {
     console.error('Failed to bind BRAKELESS server:', err);
     process.exit(1);
   });
+  await hydrateServerStateFromCloudSql();
   startListening();
 }
 

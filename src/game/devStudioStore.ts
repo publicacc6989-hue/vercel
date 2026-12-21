@@ -22,6 +22,7 @@ import {
   getInGameStockBikeSeeds,
   getItemStockInfo,
   getSeedAvailabilityCatalog,
+  hasNonDefaultDevStudioContent,
   normalizeDevArtworkSpec,
   normalizeDevAutoRigCharacterSpec,
   normalizeDevAutoRigCharactersList,
@@ -95,7 +96,7 @@ export class DevStudioStore {
       fs.mkdirSync(dir, { recursive: true });
     }
     if (!fs.existsSync(this.filePath)) {
-      const initial = createDefaultDevStudioState();
+      const initial = createDefaultDevStudioState('1970-01-01T00:00:00.000Z');
       this.writeFileAtomic(initial);
     }
   }
@@ -124,7 +125,15 @@ export class DevStudioStore {
       ensureAssetsDir();
       const ext = part.format === 'obj' ? 'obj' : part.format === 'gltf' ? 'gltf' : 'glb';
       const safeId = this.sanitizeAssetSegment(part.id);
-      const filename = `${safeId}.${ext}`;
+      let filename = `${safeId}.${ext}`;
+      if (part.payloadUrl && part.payloadUrl.startsWith('/api/dev/assets/')) {
+        const candidate = this.sanitizeAssetSegment(
+          path.basename(decodeURIComponent(part.payloadUrl.slice('/api/dev/assets/'.length).split('?')[0]))
+        );
+        if (candidate && candidate.toLowerCase().endsWith(`.${ext}`)) {
+          filename = candidate;
+        }
+      }
       const targetPath = path.join(assetsDir, filename);
       if (ext === 'glb') {
         const cleanB64 = part.payloadData.includes(',')
@@ -1945,56 +1954,42 @@ export class DevStudioStore {
     options: { forceReplace?: boolean } = {}
   ): Promise<{
     hydrated: boolean;
+    serverNewerThanCloud: boolean;
     state: DevStudioState;
     publicState: DevPublicState;
   }> {
     if (!rawCloud || typeof rawCloud !== 'object') {
       const curr = this.readStore();
-      return { hydrated: false, state: curr, publicState: toPublicDevState(curr, true) };
+      return {
+        hydrated: false,
+        serverNewerThanCloud: hasNonDefaultDevStudioContent(curr),
+        state: curr,
+        publicState: toPublicDevState(curr, true),
+      };
     }
     const parsed = rawCloud as Partial<DevStudioState>;
-    const defaults = createDefaultDevStudioState();
+    const defaults = createDefaultDevStudioState('1970-01-01T00:00:00.000Z');
 
     return this.runSerialized(() => {
       const store = this.readStore();
       const storeTs = Date.parse(store.updatedAt || '') || 0;
       const incomingTs = Date.parse(String(parsed.updatedAt || '')) || 0;
 
-      const storeIsFreshDefault =
-        store.customBikes.length === 0 &&
-        (store.customWheelsets?.length ?? 0) === 0 &&
-        (store.customParts?.length ?? 0) === 0 &&
-        Object.keys(store.stockBikeOverrides ?? {}).length === 0 &&
-        Object.keys(store.mapHdris ?? {}).length === 0 &&
-        (store.customArtworks?.length ?? 0) === 0 &&
-        (store.versionState?.releases?.length ?? 0) <= 1;
-
-      const incomingHasAssets =
-        (Array.isArray(parsed.customBikes) && parsed.customBikes.length > 0) ||
-        (Array.isArray(parsed.customWheelsets) && parsed.customWheelsets.length > 0) ||
-        (Array.isArray(parsed.customParts) && parsed.customParts.length > 0) ||
-        (parsed.stockBikeOverrides && Object.keys(parsed.stockBikeOverrides).length > 0) ||
-        (parsed.mapHdris && Object.keys(parsed.mapHdris).length > 0) ||
-        (Array.isArray(parsed.customArtworks) && parsed.customArtworks.length > 0) ||
-        (parsed.bikeTunes && Object.keys(parsed.bikeTunes).length > 0) ||
-        (parsed.characterConfigs && Object.keys(parsed.characterConfigs).length > 0) ||
-        (parsed.sprintConfigs && Object.keys(parsed.sprintConfigs).length > 0) ||
-        Boolean(
-          parsed.sprintConfig &&
-            typeof parsed.sprintConfig === 'object' &&
-            (parsed.sprintConfig as unknown as Record<string, unknown>).byBike &&
-            typeof (parsed.sprintConfig as unknown as Record<string, unknown>).byBike === 'object' &&
-            Object.keys((parsed.sprintConfig as unknown as { byBike: Record<string, unknown> }).byBike).length > 0
-        );
+      const storeHasContent = hasNonDefaultDevStudioContent(store);
+      const incomingHasContent = hasNonDefaultDevStudioContent(parsed);
 
       const shouldHydrate =
         Boolean(options.forceReplace) ||
-        (storeIsFreshDefault && Boolean(incomingHasAssets)) ||
-        incomingTs > storeTs + 1000;
+        (!storeHasContent && incomingHasContent) ||
+        (incomingHasContent && incomingTs > storeTs + 1000);
 
       if (!shouldHydrate) {
+        const serverNewerThanCloud =
+          (storeHasContent && !incomingHasContent) ||
+          (storeHasContent && incomingHasContent && storeTs > incomingTs + 1000);
         return {
           hydrated: false,
+          serverNewerThanCloud,
           state: store,
           publicState: toPublicDevState(store, true),
         };
@@ -2207,6 +2202,7 @@ export class DevStudioStore {
       this.writeFileAtomic(nextState);
       return {
         hydrated: true,
+        serverNewerThanCloud: false,
         state: nextState,
         publicState: toPublicDevState(nextState, true),
       };
@@ -2613,6 +2609,40 @@ export class DevStudioStore {
       customParts,
       mapHdris,
       customArtworks,
+    };
+  }
+
+  public exportFullStateForCloudSnapshot(): DevStudioState {
+    const store = this.readStore();
+    const inlineBike = (b: DevCustomBikeSpec): DevCustomBikeSpec => ({
+      ...b,
+      importedParts: (b.importedParts ?? []).map((p) => this.inlinePartPayloadForExport(p)),
+    });
+    const stockBikeOverrides: Record<string, DevCustomBikeSpec> = {};
+    for (const [k, v] of Object.entries(store.stockBikeOverrides ?? {})) {
+      stockBikeOverrides[k] = inlineBike(v);
+    }
+    const mapHdris: DevStudioState['mapHdris'] = {};
+    for (const [mapId, hdri] of Object.entries(store.mapHdris ?? {})) {
+      if (hdri) {
+        mapHdris[mapId as MapId] = this.inlineHdriPayloadForExport(hdri);
+      }
+    }
+    return {
+      ...store,
+      customBikes: (store.customBikes ?? []).map(inlineBike),
+      stockBikeOverrides,
+      customWheelsets: (store.customWheelsets ?? []).map((ws) => ({
+        ...ws,
+        frontWheelPart: ws.frontWheelPart ? this.inlinePartPayloadForExport(ws.frontWheelPart) : null,
+        rearWheelPart: ws.rearWheelPart ? this.inlinePartPayloadForExport(ws.rearWheelPart) : null,
+      })),
+      customParts: (store.customParts ?? []).map((cp) => ({
+        ...cp,
+        part: this.inlinePartPayloadForExport(cp.part),
+      })),
+      mapHdris,
+      customArtworks: (store.customArtworks ?? []).map((a) => this.inlineArtworkForExport(a)),
     };
   }
 
